@@ -1,0 +1,9 @@
+.git
+.venv
+venv
+__pycache__
+.pytest_cache
+.ipynb_checkpoints
+test_videos
+*.pyc
+.env
