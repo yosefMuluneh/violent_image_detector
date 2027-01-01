@@ -117,8 +117,11 @@ curl http://localhost:8000/v1/videos/jobs/<job_id>
 | `JOB_HEARTBEAT_SECONDS` | Worker heartbeat interval | `20` |
 | `OUTBOX_POLL_SECONDS` | Dispatcher polling interval | `2` |
 | `OUTBOX_BATCH_SIZE` | Events per dispatcher pass | `50` |
+| `ORPHAN_UPLOAD_GRACE_SECONDS` | Age before unreferenced files are removed | `86400` |
 
 Set an ingress/proxy request-body limit as well as `MAX_UPLOAD_BYTES`; application checks alone do not prevent oversized multipart bodies from reaching the server.
+
+The dispatcher removes unreferenced local upload files only after the configured grace period. This safely handles ambiguous database commit outcomes without deleting a file still referenced by a job.
 
 ## Docker
 
@@ -138,6 +141,8 @@ For production, use managed PostgreSQL and Redis, persistent shared/object stora
 ```bash
 .venv/bin/python -m pytest -v
 ```
+
+CI applies the Alembic migrations against PostgreSQL 16 and runs the test suite on Python 3.11.
 
 ## Security and current limitations
 

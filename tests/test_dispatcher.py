@@ -38,11 +38,7 @@ def make_job(factory, status="queued", attempt_count=0, heartbeat_at=None):
 def test_dispatcher_publishes_outbox_event_once(tmp_path, monkeypatch):
     engine, factory = setup_database(tmp_path, monkeypatch)
     job_id = make_job(factory)
-    event = OutboxEvent(
-        job_id=job_id,
-        event_type="video.process",
-        payload={"job_id": str(job_id)},
-    )
+    event = OutboxEvent(job_id=job_id, event_type="video.process", payload={"job_id": str(job_id)})
     with factory() as session:
         session.add(event)
         session.commit()
@@ -58,12 +54,35 @@ def test_dispatcher_publishes_outbox_event_once(tmp_path, monkeypatch):
     assert dispatcher.dispatch_pending_events() == 1
     assert dispatcher.dispatch_pending_events() == 0
     assert len(enqueued) == 1
-    assert enqueued[0][0] == "services.worker.process_video_job"
-    assert enqueued[0][1] == str(job_id)
-    assert enqueued[0][2] == str(event_id)
+    assert enqueued[0] == ("services.worker.process_video_job", str(job_id), str(event_id))
     with factory() as session:
         saved = session.get(OutboxEvent, event_id)
         assert saved.delivered_at is not None
+        assert saved.attempts == 1
+    engine.dispose()
+
+
+def test_dispatch_failure_uses_backoff(tmp_path, monkeypatch):
+    engine, factory = setup_database(tmp_path, monkeypatch)
+    job_id = make_job(factory)
+    event = OutboxEvent(job_id=job_id, event_type="video.process", payload={"job_id": str(job_id)})
+    with factory() as session:
+        session.add(event)
+        session.commit()
+        event_id = event.id
+
+    class BrokenQueue:
+        def enqueue(self, *args, **kwargs):
+            raise ConnectionError("Redis unavailable")
+
+    monkeypatch.setattr(dispatcher, "get_video_queue", lambda: BrokenQueue())
+    assert dispatcher.dispatch_pending_events() == 0
+    assert dispatcher.dispatch_pending_events() == 0
+    with factory() as session:
+        saved = session.get(OutboxEvent, event_id)
+        assert saved.delivered_at is None
+        assert saved.locked_until is not None
+        assert saved.last_error == "ConnectionError"
         assert saved.attempts == 1
     engine.dispose()
 
@@ -97,4 +116,31 @@ def test_recovery_exhausts_attempt_budget(tmp_path, monkeypatch):
         job = session.get(VideoJob, job_id)
         assert job.status == "failed"
         assert job.error_code == "worker_lease_expired"
+    engine.dispose()
+
+
+def test_orphan_cleanup_preserves_referenced_files(tmp_path, monkeypatch):
+    engine, factory = setup_database(tmp_path, monkeypatch)
+    referenced_key = f"{uuid.uuid4()}.mp4"
+    job_id = make_job(factory)
+    with factory() as session:
+        job = session.get(VideoJob, job_id)
+        job.storage_key = referenced_key
+        session.commit()
+
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    referenced = upload_dir / referenced_key
+    orphan = upload_dir / "orphan.mp4"
+    referenced.write_bytes(b"referenced")
+    orphan.write_bytes(b"orphan")
+    old_time = datetime.now().timestamp() - 7200
+    import os
+    os.utime(orphan, (old_time, old_time))
+
+    monkeypatch.setattr(dispatcher, "UPLOAD_DIR", upload_dir)
+    monkeypatch.setattr(dispatcher, "ORPHAN_GRACE_SECONDS", 60)
+    assert dispatcher.cleanup_orphaned_uploads() == 1
+    assert referenced.exists()
+    assert not orphan.exists()
     engine.dispose()

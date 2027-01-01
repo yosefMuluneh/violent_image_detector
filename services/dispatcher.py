@@ -7,6 +7,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from rq.exceptions import DuplicateJobError
 from sqlalchemy import or_, select, update
@@ -20,6 +21,8 @@ logger = logging.getLogger(__name__)
 POLL_SECONDS = float(os.getenv("OUTBOX_POLL_SECONDS", "2"))
 BATCH_SIZE = int(os.getenv("OUTBOX_BATCH_SIZE", "50"))
 OUTBOX_LOCK_SECONDS = 60
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "uploads"))
+ORPHAN_GRACE_SECONDS = int(os.getenv("ORPHAN_UPLOAD_GRACE_SECONDS", "86400"))
 
 
 def recover_stale_jobs(limit: int = 100) -> int:
@@ -45,7 +48,7 @@ def recover_stale_jobs(limit: int = 100) -> int:
                 or_(VideoJob.heartbeat_at.is_(None), VideoJob.heartbeat_at < cutoff),
             )
             if attempt_count >= get_job_max_attempts():
-                changed = session.execute(
+                session.execute(
                     update(VideoJob)
                     .where(*ownership)
                     .values(
@@ -99,17 +102,18 @@ def dispatch_pending_events(limit: int = BATCH_SIZE) -> int:
 
     for event_id in pending_ids:
         token = uuid.uuid4()
+        claimed_at = datetime.now(timezone.utc)
         with get_session_factory()() as session:
             claim = session.execute(
                 update(OutboxEvent)
                 .where(
                     OutboxEvent.id == event_id,
                     OutboxEvent.delivered_at.is_(None),
-                    or_(OutboxEvent.locked_until.is_(None), OutboxEvent.locked_until < now),
+                    or_(OutboxEvent.locked_until.is_(None), OutboxEvent.locked_until < claimed_at),
                 )
                 .values(
                     lock_token=token,
-                    locked_until=now + timedelta(seconds=OUTBOX_LOCK_SECONDS),
+                    locked_until=claimed_at + timedelta(seconds=OUTBOX_LOCK_SECONDS),
                     attempts=OutboxEvent.attempts + 1,
                 )
             )
@@ -153,28 +157,59 @@ def dispatch_pending_events(limit: int = BATCH_SIZE) -> int:
         except Exception as exc:
             logger.exception("Could not dispatch outbox event %s", event_id)
             with get_session_factory()() as session:
-                session.execute(
-                    update(OutboxEvent)
-                    .where(OutboxEvent.id == event_id, OutboxEvent.lock_token == token)
-                    .values(
-                        lock_token=None,
-                        locked_until=None,
-                        # Never persist exception strings that may contain credentials.
-                        last_error=type(exc).__name__[:500],
+                event = session.get(OutboxEvent, event_id)
+                if event is not None and event.lock_token == token:
+                    delay = min(300, 2 ** min(event.attempts, 8))
+                    session.execute(
+                        update(OutboxEvent)
+                        .where(OutboxEvent.id == event_id, OutboxEvent.lock_token == token)
+                        .values(
+                            lock_token=None,
+                            locked_until=datetime.now(timezone.utc) + timedelta(seconds=delay),
+                            # Never persist exception strings that may contain credentials.
+                            last_error=type(exc).__name__[:500],
+                        )
                     )
-                )
-                session.commit()
+                    session.commit()
     return delivered
+
+
+def cleanup_orphaned_uploads() -> int:
+    """Remove unreferenced files only after a conservative grace period."""
+    if not UPLOAD_DIR.exists():
+        return 0
+    cutoff = time.time() - ORPHAN_GRACE_SECONDS
+    with get_session_factory()() as session:
+        referenced = set(session.execute(select(VideoJob.storage_key)).scalars())
+    removed = 0
+    for path in UPLOAD_DIR.iterdir():
+        try:
+            if path.is_symlink() or not path.is_file() or path.name in referenced:
+                continue
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            logger.exception("Could not inspect or remove orphan upload %s", path.name)
+    return removed
 
 
 def run_dispatcher() -> None:
     logger.info("Starting outbox dispatcher and stale-job recovery loop")
+    next_cleanup = 0.0
     while True:
         try:
             recovered = recover_stale_jobs()
             delivered = dispatch_pending_events()
-            if recovered or delivered:
-                logger.info("Recovered %s jobs; dispatched %s events", recovered, delivered)
+            removed = 0
+            if time.monotonic() >= next_cleanup:
+                removed = cleanup_orphaned_uploads()
+                next_cleanup = time.monotonic() + 3600
+            if recovered or delivered or removed:
+                logger.info(
+                    "Recovered %s jobs; dispatched %s events; removed %s orphan uploads",
+                    recovered, delivered, removed,
+                )
         except Exception:
             logger.exception("Dispatcher cycle failed")
         time.sleep(POLL_SECONDS)
