@@ -81,7 +81,10 @@ async def predict_video(
         return {
             "status": "completed",
             "review_required": True,
-            "frames_analyzed": results[-1].end_frame + 1,
+            "video_frame_count": results[0].video_frame_count,
+            "frames_analyzed": sum(
+                item.sampled_frame_count for item in results
+            ),
             "windows": [
                 {
                     "start_frame": item.start_frame,
