@@ -19,4 +19,4 @@ COPY mobile_BILSTM_model.h5 ./mobile_BILSTM_model.h5
 
 EXPOSE 8000
 
-CMD ["uvicorn", "services.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "uvicorn services.api.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000}"]

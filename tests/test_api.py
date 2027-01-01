@@ -65,3 +65,42 @@ def test_predict_uploads_real_video() -> None:
     probabilities = body["windows"][0]["probabilities"]
     assert set(probabilities) == {"NonViolence", "Violence"}
     assert abs(sum(probabilities.values()) - 1.0) < 1e-5
+
+
+def test_ready_endpoint_loads_model() -> None:
+    response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+
+def test_predict_rejects_empty_upload() -> None:
+    response = client.post(
+        "/v1/videos/predict",
+        files={"file": ("empty.mp4", b"", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert "empty" in response.json()["detail"].lower()
+
+
+def test_predict_rejects_oversized_upload(monkeypatch) -> None:
+    from services.api import main
+
+    monkeypatch.setattr(main, "MAX_UPLOAD_BYTES", 4)
+
+    response = client.post(
+        "/v1/videos/predict",
+        files={"file": ("large.mp4", b"12345", "video/mp4")},
+    )
+
+    assert response.status_code == 413
+
+
+def test_predict_rejects_invalid_video() -> None:
+    response = client.post(
+        "/v1/videos/predict",
+        files={"file": ("invalid.mp4", b"not a real video", "video/mp4")},
+    )
+
+    assert response.status_code == 422
