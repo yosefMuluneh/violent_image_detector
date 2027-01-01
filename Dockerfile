@@ -15,8 +15,9 @@ RUN python -m pip install --upgrade pip && pip install -r requirements.txt
 
 COPY ml ./ml
 COPY services ./services
+COPY migrations ./migrations
+COPY alembic.ini ./alembic.ini
 COPY mobile_BILSTM_model.h5 ./mobile_BILSTM_model.h5
 
 EXPOSE 8000
-
 CMD ["sh", "-c", "uvicorn services.api.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000}"]

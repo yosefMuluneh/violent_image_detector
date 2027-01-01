@@ -149,3 +149,9 @@ async def predict_video(
 
         if temporary_path and os.path.exists(temporary_path):
             os.unlink(temporary_path)
+
+
+# Asynchronous video processing endpoints.
+from services.api.jobs import router as jobs_router
+
+app.include_router(jobs_router)
