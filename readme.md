@@ -2,143 +2,143 @@
 
 A production-oriented video classification API built around the repository's existing MobileNetV2 + BiLSTM Keras model.
 
-The API returns model estimates as advisory signals for human review. Predictions are not definitive determinations about people or events and should not be used as the sole basis for consequential decisions.
+Model outputs are advisory signals for human review, not definitive determinations. They must not be the sole basis for consequential decisions.
 
-## Existing model contract
+## Model contract
 
-- **Model:** `mobile_BILSTM_model.h5`
-- **Framework:** TensorFlow / Keras
-- **Input:** 16 sampled frames, resized to 64 × 64
-- **Normalization:** Pixel values divided by 255
-- **Output classes:** `NonViolence`, `Violence`
+- Model: `mobile_BILSTM_model.h5`
+- Input: 16 sampled frames resized to 64 × 64
+- Normalization: pixel values divided by 255
+- Output classes: `NonViolence`, `Violence`
 
-The inference adapter preserves the preprocessing used by the original training workflow. Color ordering and frame sampling should remain consistent with the training pipeline.
+The inference adapter preserves the original training preprocessing. Do not change frame sampling or color ordering without retraining and validating the model.
 
-## Requirements
+## Architecture
 
-- Python 3.11
-- pip
-- The trained model file in the repository root
+- **API:** validates uploads and commits a job plus its outbox event in one PostgreSQL transaction.
+- **PostgreSQL:** authoritative job state and transactional outbox.
+- **Outbox dispatcher:** publishes pending events to Redis and recovers jobs whose worker lease expires.
+- **Redis/RQ:** transports work to independent worker processes.
+- **Worker:** claims jobs with a unique attempt token, refreshes a heartbeat during inference, and commits results only while its token remains current.
 
-## Run locally
+Redis is a delivery mechanism, not the source of truth. Publishing is at-least-once; duplicate messages are expected and safely ignored by the atomic job claim. Unexpected worker errors are retried up to `JOB_MAX_ATTEMPTS`.
 
-Create and activate a virtual environment:
+## Local setup
+
+Use Python 3.11. Create a virtual environment and install dependencies:
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
-```
-
-Install dependencies:
-
-```bash
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+cp .env.example .env
 ```
 
-Start the API:
+Set valid PostgreSQL and Redis connection strings in `.env`. Do not commit the real file.
+
+### Database migrations
+
+For a **new empty database**:
 
 ```bash
-uvicorn services.api.main:app --reload --host 0.0.0.0 --port 8000
+.venv/bin/alembic upgrade head
 ```
 
-## API endpoints
+For an **existing development database created by the previous `Base.metadata.create_all` version**, first verify that its `video_jobs` table matches migration `0001_video_jobs_baseline`. Then baseline it and apply the new migration:
+
+```bash
+.venv/bin/alembic stamp 0001_video_jobs_baseline
+.venv/bin/alembic upgrade head
+```
+
+Do not run the stamp command on an empty database. Back up important data before migrating. Future schema changes must be new Alembic revisions; do not use `create_all` for production schema evolution.
+
+### Run the services
+
+The API, RQ worker, and outbox dispatcher are separate processes. Run each in its own terminal with the same environment and shared `UPLOAD_DIR`.
+
+API:
+
+```bash
+set -a && source .env && set +a
+.venv/bin/uvicorn services.api.main:app --host 0.0.0.0 --port 8000
+```
+
+RQ worker:
+
+```bash
+set -a && source .env && set +a
+.venv/bin/rq worker --url "$REDIS_URL" video-processing
+```
+
+Outbox dispatcher and stale-job recovery:
+
+```bash
+set -a && source .env && set +a
+.venv/bin/python -m services.dispatcher
+```
+
+The API and worker must see the same uploaded files at the same `UPLOAD_DIR`. Separate-host deployment therefore needs a shared mounted volume or an object-storage adapter; a local disk on the API host is not shared storage.
+
+## API
 
 | Method | Endpoint | Purpose |
 |---|---|---|
 | GET | `/health` | Process liveness |
-| GET | `/ready` | Verify that the model can load |
+| GET | `/ready` | Verify model readiness |
 | GET | `/v1/model/status` | Model loading state and input contract |
-| POST | `/v1/videos/predict` | Submit a video for inference |
+| POST | `/v1/videos/predict` | Synchronous advisory inference |
+| POST | `/v1/videos/jobs` | Create an asynchronous job |
+| GET | `/v1/videos/jobs/{job_id}` | Read job status and completed result |
 
-Check service health:
-
-```bash
-curl http://localhost:8000/health
-```
-
-Check model readiness:
+Submit an asynchronous job:
 
 ```bash
-curl http://localhost:8000/ready
+curl -X POST http://localhost:8000/v1/videos/jobs -F "file=@path/to/video.mp4"
 ```
 
-Inspect model status:
+Poll the returned job ID:
 
 ```bash
-curl http://localhost:8000/v1/model/status
+curl http://localhost:8000/v1/videos/jobs/<job_id>
 ```
-
-Submit a video:
-
-```bash
-curl -X POST http://localhost:8000/v1/videos/predict \
-  -F "file=@path/to/video.mp4"
-```
-
-Supported extensions: MP4, MOV, AVI, MKV, and WebM.
-
-The default maximum upload size is 100 MiB. Uploaded temporary files are deleted after processing.
 
 ## Configuration
 
-`.env.example` is a configuration template. The application reads environment variables directly; it does not automatically load a `.env` file.
-
-For local development, create `.env` and load it before starting the API:
-
-```bash
-cp .env.example .env
-set -a
-source .env
-set +a
-
 | Variable | Purpose | Default |
 |---|---|---|
-| `MODEL_PATH` | Trained model location | `mobile_BILSTM_model.h5` |
-| `MAX_UPLOAD_BYTES` | Maximum accepted upload size | `104857600` |
-| `HOST` | API bind address | `0.0.0.0` |
-| `PORT` | API port | `8000` |
+| `DATABASE_URL` | PostgreSQL connection | required |
+| `REDIS_URL` | Redis connection | required |
+| `UPLOAD_DIR` | Shared upload directory | `uploads` |
+| `MAX_UPLOAD_BYTES` | Maximum upload size | 100 MiB |
+| `JOB_MAX_ATTEMPTS` | Maximum claimed attempts | `3` |
+| `JOB_LEASE_SECONDS` | Time without heartbeat before recovery | `120` |
+| `JOB_HEARTBEAT_SECONDS` | Worker heartbeat interval | `20` |
+| `OUTBOX_POLL_SECONDS` | Dispatcher polling interval | `2` |
+| `OUTBOX_BATCH_SIZE` | Events per dispatcher pass | `50` |
+
+Set an ingress/proxy request-body limit as well as `MAX_UPLOAD_BYTES`; application checks alone do not prevent oversized multipart bodies from reaching the server.
 
 ## Docker
 
-Build the image:
+Build one image and run it as three services with the same environment and shared upload volume:
 
 ```bash
-docker build -t video-intelligence-api .
+docker build -t video-intelligence .
+docker run --rm --env-file .env -p 8000:8000 -v video-uploads:/app/uploads video-intelligence
+docker run --rm --env-file .env -v video-uploads:/app/uploads video-intelligence sh -c 'rq worker --url "$REDIS_URL" video-processing'
+docker run --rm --env-file .env -v video-uploads:/app/uploads video-intelligence python -m services.dispatcher
 ```
 
-Run the container:
-
-```bash
-docker run --rm --env-file .env -p 8000:8000 video-intelligence-api
-```
-
-To use another port:
-
-```bash
-docker run --rm -e PORT=8080 -p 8080:8080 video-intelligence-api
-```
+For production, use managed PostgreSQL and Redis, persistent shared/object storage, TLS, ingress upload limits, and independent health monitoring for all three processes.
 
 ## Tests
-
-Run the test suite:
 
 ```bash
 .venv/bin/python -m pytest -v
 ```
 
-## Current scope and limitations
+## Security and current limitations
 
-M1 establishes the model inference adapter and video-upload API foundation.
-
-Not yet included:
-
-- Background job processing
-- Database persistence
-- Browser-based live input
-- Reviewer workflow
-- Authentication and authorization
-- Production monitoring
-- Deployment automation
-
-**Deployment note:** This milestone is not yet ready for unrestricted public exposure. Authentication, request quotas, ingress-level upload limits, and additional operational safeguards are needed before public deployment.
+This milestone improves delivery and worker recovery; it does **not** make the API safe for unrestricted public exposure. Authentication, job ownership/authorization, quotas/rate limits, private result access, object storage, retention policy, and operational monitoring remain required before public deployment.
