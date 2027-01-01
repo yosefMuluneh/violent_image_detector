@@ -199,3 +199,115 @@ def test_worker_handles_missing_upload(tmp_path, monkeypatch):
         assert saved_job.error_code == "upload_missing"
 
     engine.dispose()
+
+
+def test_worker_preserves_upload_when_failure_cannot_be_saved(
+    tmp_path, monkeypatch
+):
+    engine, factory, upload_dir = setup_worker_database(
+        tmp_path, monkeypatch
+    )
+
+    job_id, video_path = create_job(factory, upload_dir)
+
+    class FakePredictor:
+        def predict_video(self, path):
+            raise ValueError("Invalid video content.")
+
+    monkeypatch.setattr(worker, "predictor", FakePredictor())
+
+    # Simulate a database failure while recording the failed state.
+    monkeypatch.setattr(worker, "_mark_failed", lambda job_id, code: False)
+
+    response = worker.process_video_job(job_id)
+
+    assert response["status"] == "failed"
+    assert response["error_code"] == "invalid_video"
+    assert video_path.exists()
+
+    with factory() as session:
+        job = session.get(VideoJob, uuid.UUID(job_id))
+        assert job.status == "processing"
+
+    engine.dispose()
+
+
+def test_worker_cleanup_failure_does_not_change_completed_job(
+    tmp_path, monkeypatch
+):
+    engine, factory, upload_dir = setup_worker_database(
+        tmp_path, monkeypatch
+    )
+
+    job_id, video_path = create_job(factory, upload_dir)
+
+    prediction = SimpleNamespace(
+        start_frame=0,
+        end_frame=150,
+        probabilities={
+            "NonViolence": 0.8,
+            "Violence": 0.2,
+        },
+        predicted_class="NonViolence",
+        video_frame_count=160,
+        sampled_frame_count=16,
+    )
+
+    class FakePredictor:
+        def predict_video(self, path):
+            return [prediction]
+
+    def fail_cleanup(storage_key, directory):
+        raise OSError("Simulated filesystem error.")
+
+    monkeypatch.setattr(worker, "predictor", FakePredictor())
+    monkeypatch.setattr(worker, "delete_upload", fail_cleanup)
+
+    response = worker.process_video_job(job_id)
+
+    assert response["status"] == "completed"
+    assert video_path.exists()
+
+    with factory() as session:
+        job = session.get(VideoJob, uuid.UUID(job_id))
+        assert job.status == "completed"
+        assert job.result is not None
+
+    engine.dispose()
+
+
+def test_worker_rejects_unsafe_storage_key(
+    tmp_path, monkeypatch
+):
+    engine, factory, upload_dir = setup_worker_database(
+        tmp_path, monkeypatch
+    )
+
+    outside_file = tmp_path / "outside.mp4"
+    outside_file.write_bytes(b"must not be deleted")
+
+    job = VideoJob(
+        original_filename="unsafe.mp4",
+        storage_key="../outside.mp4",
+        content_type="video/mp4",
+        file_size_bytes=10,
+        status="queued",
+    )
+
+    with factory() as session:
+        session.add(job)
+        session.commit()
+        job_id = str(job.id)
+
+    response = worker.process_video_job(job_id)
+
+    assert response["status"] == "failed"
+    assert response["error_code"] == "invalid_storage_key"
+    assert outside_file.exists()
+
+    with factory() as session:
+        saved_job = session.get(VideoJob, uuid.UUID(job_id))
+        assert saved_job.status == "failed"
+        assert saved_job.error_code == "invalid_storage_key"
+
+    engine.dispose()

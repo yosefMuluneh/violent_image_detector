@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from datetime import datetime, timezone
@@ -14,6 +15,8 @@ from services.database import get_session_factory
 from services.models import VideoJob
 from services.storage import delete_upload
 
+logger = logging.getLogger(__name__)
+
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "uploads"))
 
 # The model is loaded lazily by VideoPredictor on the first inference.
@@ -25,22 +28,41 @@ NOTICE = (
 )
 
 
-def _mark_failed(job_id: uuid.UUID, error_code: str) -> None:
-    """Record a safe failure code without exposing internal exceptions."""
-    with get_session_factory()() as session:
-        session.execute(
-            update(VideoJob)
-            .where(
-                VideoJob.id == job_id,
-                VideoJob.status == "processing",
+def _mark_failed(job_id: uuid.UUID, error_code: str) -> bool:
+    """Persist a safe failure state. Return True only after a successful commit."""
+    try:
+        with get_session_factory()() as session:
+            result = session.execute(
+                update(VideoJob)
+                .where(
+                    VideoJob.id == job_id,
+                    VideoJob.status == "processing",
+                )
+                .values(
+                    status="failed",
+                    error_code=error_code,
+                    finished_at=datetime.now(timezone.utc),
+                )
             )
-            .values(
-                status="failed",
-                error_code=error_code,
-                finished_at=datetime.now(timezone.utc),
-            )
-        )
-        session.commit()
+
+            if result.rowcount != 1:
+                session.rollback()
+                return False
+
+            session.commit()
+            return True
+
+    except Exception:
+        logger.exception("Could not persist failure state for job %s", job_id)
+        return False
+
+
+def _safe_delete_upload(storage_key: str) -> None:
+    """Attempt cleanup without masking the job's processing outcome."""
+    try:
+        delete_upload(storage_key, UPLOAD_DIR)
+    except Exception:
+        logger.exception("Could not clean up upload %s", storage_key)
 
 
 def process_video_job(job_id: str) -> dict[str, str]:
@@ -76,18 +98,35 @@ def process_video_job(job_id: str) -> dict[str, str]:
 
         storage_key = job.storage_key
 
-    video_path = (UPLOAD_DIR.resolve() / storage_key).resolve()
+    # Reject directory traversal and absolute paths before accessing files.
+    root = UPLOAD_DIR.resolve()
+    key_path = Path(storage_key)
+
+    if (
+        not storage_key
+        or key_path.is_absolute()
+        or len(key_path.parts) != 1
+        or key_path.name != storage_key
+    ):
+        if _mark_failed(parsed_job_id, "invalid_storage_key"):
+            # Do not delete anything using an untrusted storage key.
+            pass
+
+        return {"status": "failed", "error_code": "invalid_storage_key"}
+
+    video_path = (root / storage_key).resolve()
+
+    if video_path.parent != root:
+        _mark_failed(parsed_job_id, "invalid_storage_key")
+        return {"status": "failed", "error_code": "invalid_storage_key"}
+
+    if not video_path.is_file():
+        if _mark_failed(parsed_job_id, "upload_missing"):
+            _safe_delete_upload(storage_key)
+
+        return {"status": "failed", "error_code": "upload_missing"}
 
     try:
-        # Never allow a database storage key to escape the upload directory.
-        if video_path.parent != UPLOAD_DIR.resolve():
-            _mark_failed(parsed_job_id, "invalid_storage_key")
-            return {"status": "failed", "error_code": "invalid_storage_key"}
-
-        if not video_path.is_file():
-            _mark_failed(parsed_job_id, "upload_missing")
-            return {"status": "failed", "error_code": "upload_missing"}
-
         predictions = predictor.predict_video(video_path)
 
         windows = [
@@ -113,6 +152,7 @@ def process_video_job(job_id: str) -> dict[str, str]:
             "notice": NOTICE,
         }
 
+        # Delete the upload only after the completed state is committed.
         with get_session_factory()() as session:
             completed = session.execute(
                 update(VideoJob)
@@ -127,28 +167,33 @@ def process_video_job(job_id: str) -> dict[str, str]:
                     finished_at=datetime.now(timezone.utc),
                 )
             )
-            session.commit()
 
             if completed.rowcount != 1:
+                session.rollback()
                 return {
                     "status": "skipped",
                     "reason": "job_state_changed",
                 }
 
+            session.commit()
+
+        _safe_delete_upload(storage_key)
+
         return {"status": "completed", "job_id": str(parsed_job_id)}
 
     except ModelNotReadyError:
-        _mark_failed(parsed_job_id, "model_unavailable")
+        if _mark_failed(parsed_job_id, "model_unavailable"):
+            _safe_delete_upload(storage_key)
+
         return {"status": "failed", "error_code": "model_unavailable"}
 
     except ValueError:
-        _mark_failed(parsed_job_id, "invalid_video")
+        if _mark_failed(parsed_job_id, "invalid_video"):
+            _safe_delete_upload(storage_key)
+
         return {"status": "failed", "error_code": "invalid_video"}
 
     except Exception:
-        # Do not expose internal exception details through the job record.
+        # Keep the upload if failure persistence does not succeed.
         _mark_failed(parsed_job_id, "processing_failed")
         raise
-
-    finally:
-        delete_upload(storage_key, UPLOAD_DIR)
